@@ -1,8 +1,8 @@
 import { queries } from "./db";
-import { status as sentinelStatus } from "./sentinel";
 import {
   buildDigestMessages,
   collectDigestItems,
+  markDigestItemsNotified,
   sendTelegram,
   telegramConfig,
   type DigestContext,
@@ -79,7 +79,8 @@ async function runScheduledDigest(): Promise<void> {
 }
 
 async function executeDigest(ctx: DigestContext): Promise<DigestRunResult> {
-  const items = collectDigestItems(sentinelStatus().lastRun);
+  const items = collectDigestItems();
+  // Sin novedades → [] → no se manda nada.
   const messages = await buildDigestMessages(items, ctx);
   for (const [index, message] of messages.entries()) {
     if (index > 0 && TELEGRAM_SEND_INTERVAL_MS > 0) {
@@ -91,14 +92,16 @@ async function executeDigest(ctx: DigestContext): Promise<DigestRunResult> {
     await sendTelegram(message);
   }
   if (messages.length > 0) {
+    // Solo tras enviar todo: si Telegram falla, se reintenta en el siguiente digest.
+    markDigestItemsNotified(items);
     queries.setSetting.run(LAST_SENT_AT_KEY, new Date().toISOString());
   }
   return {
     message: messages.join("\n\n---\n\n"),
     messages,
     sent: messages.length,
-    prs: items.prs.length + items.truncatedPRs,
-    issues: items.issues.length + items.truncatedIssues,
+    prs: items.prs.length,
+    issues: items.issues.length,
   };
 }
 
@@ -125,13 +128,14 @@ export async function previewDigest(ctx: DigestContext): Promise<{
   prs: number;
   issues: number;
 }> {
-  const items = collectDigestItems(sentinelStatus().lastRun);
+  // Vista previa: no marca nada como avisado.
+  const items = collectDigestItems();
   const messages = await buildDigestMessages(items, ctx);
   return {
     message: messages.join("\n\n---\n\n"),
     messages,
-    prs: items.prs.length + items.truncatedPRs,
-    issues: items.issues.length + items.truncatedIssues,
+    prs: items.prs.length,
+    issues: items.issues.length,
   };
 }
 

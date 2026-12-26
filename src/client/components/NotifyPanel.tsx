@@ -144,7 +144,7 @@ export function NotifyPanel({ status, onChange }: Props) {
 }
 
 function formatMessages(messages: string[], fallback: string): string {
-  if (messages.length === 0) return "(sin mensajes: no hay PRs destacadas)";
+  if (messages.length === 0) return "(sin novedades: no hay issues ni PRs nuevos desde el último aviso)";
   return messages.join("\n\n---\n\n") || fallback;
 }
 

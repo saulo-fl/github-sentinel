@@ -3,11 +3,13 @@ import {
   buildDigestMessages,
   escapeHtml,
   fitTelegramLimit,
+  packMessages,
   sendTelegram,
   telegramConfig,
   type DigestItems,
 } from "./telegram";
-import type { IssueWithRepo } from "./db";
+import type { IssueWithRepo, PullRequestWithRepo } from "./db";
+import type { SummaryInput, SummaryResult } from "./summarize";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -129,41 +131,129 @@ test("telegramConfig usa el timezone por defecto si DIGEST_TIMEZONE viene vacío
   }
 });
 
-// F2: el fallback (sin PRs, sin LLM) debe escapar título/resumen/url de issues externas.
-test("buildDigestMessages escapa HTML de issues externos en el fallback", async () => {
-  const issue = {
-    title: "<script>&",
-    analysis_summary: "a<b",
-    owner: "o",
-    repo_name: "r",
-    issue_number: 1,
+const ctx = { slot: "manual" as const, timezone: "America/Mexico_City" };
+
+function issue(repo: string, n: number, title: string, body: string | null = null) {
+  const [owner, repo_name] = repo.split("/");
+  return {
+    id: n,
+    owner,
+    repo_name,
+    issue_number: n,
+    title,
+    body,
+    author: "alguien",
     created_at: new Date().toISOString(),
-    html_url: "https://x/?a=1&b=2",
+    html_url: `https://github.com/${repo}/issues/${n}`,
   } as unknown as IssueWithRepo;
+}
 
-  const items: DigestItems = {
-    prs: [],
-    issues: [issue],
-    truncatedPRs: 0,
-    truncatedIssues: 0,
-    totals: {
-      repos: 0,
-      openIssues: 0,
-      analyzedIssues: 0,
-      openPRs: 0,
-      lastScan: null,
-    },
-  };
+function pr(repo: string, n: number, title: string) {
+  const [owner, repo_name] = repo.split("/");
+  return {
+    id: n,
+    owner,
+    repo_name,
+    pr_number: n,
+    title,
+    body: null,
+    author: "colaborador",
+    created_at: new Date().toISOString(),
+    html_url: `https://github.com/${repo}/pull/${n}`,
+  } as unknown as PullRequestWithRepo;
+}
 
-  const messages = await buildDigestMessages(items, {
-    slot: "manual",
-    timezone: "America/Mexico_City",
+// Resumidor falso: no llama a claude.
+const fakeSummary = async (items: SummaryInput[]): Promise<SummaryResult> => ({
+  general: "Dos correcciones y un PR de docs.",
+  items: new Map(items.map((it) => [it.id, `resumen de ${it.id}`])),
+  source: "claude",
+});
+
+test("sin novedades no genera mensajes (no se manda nada)", async () => {
+  const items: DigestItems = { issues: [], prs: [], pending: 0 };
+  let called = false;
+  const messages = await buildDigestMessages(items, ctx, async (x) => {
+    called = true;
+    return fakeSummary(x);
   });
+  expect(messages).toEqual([]);
+  expect(called).toBe(false);
+});
 
-  expect(messages).toHaveLength(1);
-  const message = messages[0]!;
+test("digest: resumen general con conteos y un bloque por repo", async () => {
+  const items: DigestItems = {
+    issues: [issue("o/a", 1, "Falla el filtro"), issue("o/a", 2, "Foto equivocada")],
+    prs: [pr("o/b", 7, "docs: README")],
+    pending: 0,
+  };
+  const [message, ...rest] = await buildDigestMessages(items, ctx, fakeSummary);
+  expect(rest).toHaveLength(0);
+  expect(message).toContain("2 issues y 1 PR nuevos</b>");
+  expect(message).toContain("en 2 repos");
+  expect(message).toContain("• o/a: 2 issues");
+  expect(message).toContain("• o/b: 1 PR");
+  expect(message).toContain("Dos correcciones y un PR de docs.");
+  expect(message).toContain("<b>📦 o/a</b> · 2 issues");
+  expect(message).toContain("<b>Issues (2)</b>");
+  expect(message).toContain("<b>PRs (1)</b>");
+  expect(message).toContain("↳ resumen de o/a#1");
+  expect(message).toContain("↳ resumen de o/b#7");
+  expect(message).toContain("https://github.com/o/b/pull/7");
+  // El bloque de o/a va antes que el de o/b.
+  expect(message.indexOf("📦 o/a")).toBeLessThan(message.indexOf("📦 o/b"));
+});
+
+test("digest: avisa cuántos quedan para el siguiente resumen", async () => {
+  const items: DigestItems = { issues: [issue("o/a", 1, "x")], prs: [], pending: 5 };
+  const [message] = await buildDigestMessages(items, ctx, fakeSummary);
+  expect(message).toContain("…y 5 más en el siguiente resumen.");
+});
+
+test("digest: escapa HTML de títulos, resúmenes y urls de terceros", async () => {
+  const evil = issue("o/r", 1, "<script>&");
+  (evil as { html_url: string }).html_url = "https://x/?a=1&b=2";
+  const messages = await buildDigestMessages(
+    { issues: [evil], prs: [], pending: 0 },
+    ctx,
+    async (items) => ({
+      general: "<b>g</b>",
+      items: new Map(items.map((it) => [it.id, "a<b"])),
+      source: "claude",
+    })
+  );
+  const message = messages.join("\n");
   expect(message).not.toContain("<script");
   expect(message).toContain("&lt;script&gt;&amp;");
   expect(message).toContain("a&lt;b");
+  expect(message).toContain("&lt;b&gt;g&lt;/b&gt;");
   expect(message).toContain("?a=1&amp;b=2");
+});
+
+test("digest largo se parte en varios mensajes bajo el límite", async () => {
+  const issues = Array.from({ length: 40 }, (_, n) =>
+    issue("o/a", n + 1, "Título largo ".repeat(8))
+  );
+  const messages = await buildDigestMessages(
+    { issues, prs: [], pending: 0 },
+    ctx,
+    async (items) => ({
+      general: "",
+      items: new Map(items.map((it) => [it.id, "x".repeat(150)])),
+      source: "claude",
+    })
+  );
+  expect(messages.length).toBeGreaterThan(1);
+  for (const m of messages) expect(m.length).toBeLessThanOrEqual(4096);
+  // Ninguna issue se pierde ni se repite.
+  const all = messages.join("\n");
+  for (let n = 1; n <= 40; n++) {
+    expect(all.match(new RegExp(`issues/${n}(?!\\d)`, "g"))).toHaveLength(1);
+  }
+});
+
+test("packMessages no parte bloques", () => {
+  const block = "y".repeat(1500);
+  const out = packMessages([block, block, block]);
+  expect(out).toEqual([`${block}\n\n${block}`, block]);
 });

@@ -94,6 +94,19 @@ db.exec(`
   );
 `);
 
+// notified_at = cuándo se avisó por Telegram. NULL = nuevo, pendiente de avisar.
+// Al añadir la columna, todo lo que ya existía cuenta como avisado: el primer
+// digest tras la migración solo trae lo realmente nuevo.
+for (const table of ["issues", "pull_requests"] as const) {
+  const columns = db
+    .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+    .all();
+  if (!columns.some((c) => c.name === "notified_at")) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN notified_at TEXT`);
+    db.exec(`UPDATE ${table} SET notified_at = seen_at`);
+  }
+}
+
 export type RepoRow = {
   id: number;
   owner: string;
@@ -125,6 +138,7 @@ export type IssueRow = {
   analysis_type: string | null;
   analysis_risk: string | null;
   analyzed_at: string | null;
+  notified_at: string | null;
 };
 
 export type IssueWithRepo = IssueRow & {
@@ -151,6 +165,7 @@ export type PullRequestRow = {
   updated_at: string | null;
   closed_at: string | null;
   seen_at: string;
+  notified_at: string | null;
 };
 
 export type PullRequestWithRepo = PullRequestRow & {
@@ -199,8 +214,9 @@ export const queries = {
   insertIssue: db.prepare(
     `INSERT INTO issues (
       repo_id, issue_number, title, body, html_url, state,
-      author, author_avatar, labels, comments, created_at, updated_at, seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      author, author_avatar, labels, comments, created_at, updated_at, seen_at,
+      notified_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING *`
   ),
   saveAnalysis: db.prepare(
@@ -233,8 +249,8 @@ export const queries = {
     `INSERT INTO pull_requests (
       repo_id, pr_number, title, body, html_url, state,
       author, author_avatar, author_type, draft, is_external,
-      labels, comments, created_at, updated_at, closed_at, seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      labels, comments, created_at, updated_at, closed_at, seen_at, notified_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(repo_id, pr_number) DO UPDATE SET
       title = excluded.title,
       body = excluded.body,
@@ -276,5 +292,30 @@ export const queries = {
   ),
   countOpenPRs: db.query<{ total: number }, []>(
     "SELECT COUNT(*) as total FROM pull_requests WHERE state = 'open' AND draft = 0 AND is_external = 1"
+  ),
+
+  // Digest: solo lo abierto que todavía no se ha avisado.
+  listNewIssues: db.query<IssueWithRepo, []>(
+    `SELECT i.*, r.owner, r.name as repo_name
+     FROM issues i
+     JOIN repos r ON r.id = i.repo_id
+     WHERE i.state = 'open' AND i.notified_at IS NULL
+     ORDER BY r.owner, r.name, i.issue_number`
+  ),
+  listNewExternalPRs: db.query<PullRequestWithRepo, []>(
+    `SELECT p.*, r.owner, r.name as repo_name
+     FROM pull_requests p
+     JOIN repos r ON r.id = p.repo_id
+     WHERE p.state = 'open' AND p.draft = 0 AND p.is_external = 1
+       AND p.notified_at IS NULL
+     ORDER BY r.owner, r.name, p.pr_number`
+  ),
+  markIssuesNotified: db.prepare(
+    `UPDATE issues SET notified_at = ?
+     WHERE id IN (SELECT value FROM json_each(?))`
+  ),
+  markPRsNotified: db.prepare(
+    `UPDATE pull_requests SET notified_at = ?
+     WHERE id IN (SELECT value FROM json_each(?))`
   ),
 };

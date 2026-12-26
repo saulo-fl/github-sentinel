@@ -8,12 +8,17 @@ import {
 } from "./github";
 import { analyzeIssue, isLLMAvailable } from "./llm";
 
-// Reportamos todo PR de un humano (dueño o colaborador); solo excluimos bots.
-// La columna is_external ahora significa "PR humano reportable".
-function isReportableAuthor(author: GitHubPullRequest["user"]): boolean {
+// PRs reportables = de otras personas. Se excluyen los bots y los del dueño del
+// repo (incluidos los automáticos que se abren con su cuenta, p. ej. inventario).
+// Las issues se avisan sean de quien sean.
+function isExternalAuthor(
+  author: GitHubPullRequest["user"],
+  repoOwner: string
+): boolean {
   if (!author?.login) return false;
   if (author.type === "Bot") return false;
   if (/\[bot\]$/i.test(author.login)) return false;
+  if (author.login.toLowerCase() === repoOwner.toLowerCase()) return false;
   return true;
 }
 
@@ -44,6 +49,9 @@ function labelName(l: GitHubIssue["labels"][number]): string {
 async function checkRepo(repo: RepoRow): Promise<CheckResult> {
   const repoKey = `${repo.owner}/${repo.name}`;
   const now = new Date().toISOString();
+  // Primer escaneo de un repo recién añadido: lo que ya tenía abierto no es
+  // "nuevo"; se guarda como avisado para no inundar el siguiente digest.
+  const baselineNotifiedAt = repo.last_checked_at ? null : now;
 
   try {
     const meta = await getRepo(repo.owner, repo.name);
@@ -79,7 +87,8 @@ async function checkRepo(repo: RepoRow): Promise<CheckResult> {
         issue.comments,
         issue.created_at,
         issue.updated_at,
-        now
+        now,
+        baselineNotifiedAt
       );
       newCount++;
     }
@@ -99,7 +108,7 @@ async function checkRepo(repo: RepoRow): Promise<CheckResult> {
       openPRs = prs.length;
       const seenPrNumbers: number[] = [];
       for (const pr of prs) {
-        const external = isReportableAuthor(pr.user);
+        const external = isExternalAuthor(pr.user, repo.owner);
         if (external && !pr.draft) externalPRs++;
         const labels = pr.labels.map(labelName);
         queries.upsertPullRequest.run(
@@ -119,7 +128,8 @@ async function checkRepo(repo: RepoRow): Promise<CheckResult> {
           pr.created_at,
           pr.updated_at,
           pr.closed_at,
-          now
+          now,
+          baselineNotifiedAt
         );
         seenPrNumbers.push(pr.number);
       }

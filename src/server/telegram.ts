@@ -1,16 +1,16 @@
 import { queries, type IssueWithRepo, type PullRequestWithRepo } from "./db";
 import {
-  prioritizePullRequests,
-  type PullRequestPriorityResult,
-} from "./llm";
+  summarizeItems,
+  type SummaryInput,
+  type SummaryResult,
+} from "./summarize";
 
 const TELEGRAM_API = "https://api.telegram.org";
 
 // Telegram acepta 4096; el margen deja sitio al sufijo de truncado.
 const MAX_MESSAGE_LENGTH = 4000;
-const MAX_PRS_FOR_PRIORITY = 12;
-const MAX_PR_DESCRIPTION_CHARS = 500;
-const MAX_ISSUES_IN_DIGEST = 10;
+// Tope por digest; lo que sobre sigue sin avisar y sale en el siguiente.
+const MAX_ITEMS_PER_DIGEST = 40;
 const PREVIEW_MESSAGE_SEPARATOR = "\n\n---\n\n";
 
 export type TelegramConfig = {
@@ -97,35 +97,31 @@ export async function sendTelegram(text: string): Promise<void> {
 }
 
 export type DigestItems = {
-  prs: PullRequestWithRepo[];
+  /** Issues abiertas sin avisar (de cualquier autor). */
   issues: IssueWithRepo[];
-  truncatedPRs: number;
-  truncatedIssues: number;
-  totals: {
-    repos: number;
-    openIssues: number;
-    analyzedIssues: number;
-    openPRs: number;
-    lastScan: string | null;
-  };
+  /** PRs abiertos, no borrador, de otras personas, sin avisar. */
+  prs: PullRequestWithRepo[];
+  /** Nuevos que no caben en este digest; quedan para el siguiente. */
+  pending: number;
 };
 
-export function collectDigestItems(lastScan: string | null = null): DigestItems {
-  const prsAll = queries.listOpenExternalPRs.all();
-  const issuesAll = queries.listOpenHighRiskIssues.all();
+export function collectDigestItems(): DigestItems {
+  const issuesAll = queries.listNewIssues.all();
+  const prsAll = queries.listNewExternalPRs.all();
+  const issues = issuesAll.slice(0, MAX_ITEMS_PER_DIGEST);
+  const prs = prsAll.slice(0, Math.max(0, MAX_ITEMS_PER_DIGEST - issues.length));
   return {
-    prs: prsAll.slice(0, MAX_PRS_FOR_PRIORITY),
-    issues: issuesAll.slice(0, MAX_ISSUES_IN_DIGEST),
-    truncatedPRs: Math.max(0, prsAll.length - MAX_PRS_FOR_PRIORITY),
-    truncatedIssues: Math.max(0, issuesAll.length - MAX_ISSUES_IN_DIGEST),
-    totals: {
-      repos: queries.listRepos.all().length,
-      openIssues: queries.countIssues.get()?.total ?? 0,
-      analyzedIssues: queries.countAnalyzed.get()?.total ?? 0,
-      openPRs: queries.countOpenPRs.get()?.total ?? 0,
-      lastScan,
-    },
+    issues,
+    prs,
+    pending: issuesAll.length + prsAll.length - issues.length - prs.length,
   };
+}
+
+/** Marca como avisados los elementos ya enviados por Telegram. */
+export function markDigestItemsNotified(items: DigestItems): void {
+  const now = new Date().toISOString();
+  queries.markIssuesNotified.run(now, JSON.stringify(items.issues.map((i) => i.id)));
+  queries.markPRsNotified.run(now, JSON.stringify(items.prs.map((p) => p.id)));
 }
 
 export type DigestContext = {
@@ -133,10 +129,52 @@ export type DigestContext = {
   timezone: string;
 };
 
+type Summarizer = (items: SummaryInput[]) => Promise<SummaryResult>;
+
+/** Sin novedades devuelve []: no se manda nada. */
 export async function buildDigestMessages(
   items: DigestItems,
-  ctx: DigestContext
+  ctx: DigestContext,
+  summarize: Summarizer = summarizeItems
 ): Promise<string[]> {
+  if (items.issues.length === 0 && items.prs.length === 0) return [];
+
+  const inputs: SummaryInput[] = [
+    ...items.issues.map((i) => ({
+      id: issueKey(i),
+      kind: "issue" as const,
+      repo: `${i.owner}/${i.repo_name}`,
+      number: i.issue_number,
+      title: i.title,
+      body: i.body,
+      author: i.author,
+    })),
+    ...items.prs.map((p) => ({
+      id: prKey(p),
+      kind: "pr" as const,
+      repo: `${p.owner}/${p.repo_name}`,
+      number: p.pr_number,
+      title: p.title,
+      body: p.body,
+      author: p.author,
+    })),
+  ];
+  const summary = await summarize(inputs);
+
+  // Agrupar por repo conservando el orden.
+  type Group = { issues: IssueWithRepo[]; prs: PullRequestWithRepo[] };
+  const groups = new Map<string, Group>();
+  const group = (repo: string) => {
+    let g = groups.get(repo);
+    if (!g) groups.set(repo, (g = { issues: [], prs: [] }));
+    return g;
+  };
+  for (const i of items.issues) group(`${i.owner}/${i.repo_name}`).issues.push(i);
+  for (const p of items.prs) group(`${p.owner}/${p.repo_name}`).prs.push(p);
+
+  const units: string[] = [];
+
+  // 1) Resumen general.
   const time = new Date().toLocaleString("es-MX", {
     timeZone: ctx.timezone,
     hour: "2-digit",
@@ -145,13 +183,69 @@ export async function buildDigestMessages(
     day: "2-digit",
     month: "short",
   });
+  const greeting =
+    ctx.slot === "morning"
+      ? "Buenos días"
+      : ctx.slot === "evening"
+        ? "Buenas tardes"
+        : "Resumen";
+  const header = [
+    `<b>GitHub Sentinel</b> · ${greeting}`,
+    `<i>${escapeHtml(time)}</i>`,
+    "",
+    `🆕 <b>${countLabel(items.issues.length, items.prs.length)} nuevos</b> en ${plural(
+      groups.size,
+      "repo",
+      "repos"
+    )}`,
+  ];
+  for (const [repo, g] of groups) {
+    header.push(`• ${escapeHtml(repo)}: ${countLabel(g.issues.length, g.prs.length)}`);
+  }
+  if (summary.general) {
+    header.push("", `<i>${escapeHtml(summary.general)}</i>`);
+  }
+  if (items.pending > 0) {
+    header.push("", `<i>…y ${items.pending} más en el siguiente resumen.</i>`);
+  }
+  units.push(header.join("\n"));
 
-  if (items.prs.length > 0) {
-    const focus = await buildPullRequestFocus(items.prs);
-    return buildPullRequestMessages(items.prs, focus);
+  // 2) Un bloque por repo.
+  for (const [repo, g] of groups) {
+    units.push(
+      `<b>📦 ${escapeHtml(repo)}</b> · ${countLabel(g.issues.length, g.prs.length)}`
+    );
+    if (g.issues.length > 0) {
+      units.push(`<b>Issues (${g.issues.length})</b>`);
+      for (const i of g.issues) {
+        units.push(
+          itemBlock(
+            `#${i.issue_number}`,
+            i.title,
+            summary.items.get(issueKey(i)) ?? "",
+            i.author,
+            i.html_url
+          )
+        );
+      }
+    }
+    if (g.prs.length > 0) {
+      units.push(`<b>PRs (${g.prs.length})</b>`);
+      for (const p of g.prs) {
+        units.push(
+          itemBlock(
+            `#${p.pr_number}`,
+            p.title,
+            summary.items.get(prKey(p)) ?? "",
+            p.author,
+            p.html_url
+          )
+        );
+      }
+    }
   }
 
-  return [buildFallbackDigestMessage(items, ctx, time)];
+  return packMessages(units);
 }
 
 export async function buildDigestMessage(
@@ -162,57 +256,48 @@ export async function buildDigestMessage(
   return messages.join(PREVIEW_MESSAGE_SEPARATOR);
 }
 
-function buildFallbackDigestMessage(
-  items: DigestItems,
-  ctx: DigestContext,
-  time: string
+function itemBlock(
+  ref: string,
+  title: string,
+  summary: string,
+  author: string | null,
+  url: string
 ): string {
-  const greeting =
-    ctx.slot === "morning"
-      ? "Buenos días"
-      : ctx.slot === "evening"
-        ? "Buenas tardes"
-        : "Resumen";
-  const lines: string[] = [];
-  lines.push(`<b>GitHub Sentinel</b> · ${greeting}`);
-  lines.push(`<i>${escapeHtml(time)}</i>`);
-  lines.push("");
-
-  if (items.prs.length === 0 && items.issues.length === 0) {
-    lines.push("✅ Todo en orden, nada pendiente de revisar.");
-    lines.push("");
-    lines.push(
-      `<i>${items.totals.repos} repos · ${items.totals.openIssues} issues totales · ${items.totals.analyzedIssues} analizadas</i>`
-    );
-    if (items.totals.lastScan) {
-      lines.push(`<i>último scan: ${relativeAge(items.totals.lastScan)}</i>`);
-    }
-    return lines.join("\n");
-  }
-
-  if (items.issues.length > 0) {
-    lines.push(
-      `<b>Issues high-risk (${items.issues.length}${items.truncatedIssues ? `+${items.truncatedIssues}` : ""})</b>`
-    );
-    for (const issue of items.issues) {
-      const age = relativeAge(issue.created_at);
-      lines.push(
-        `• ${escapeHtml(`${issue.owner}/${issue.repo_name}`)} #${issue.issue_number} · ${age}`
-      );
-      lines.push(`  ${escapeHtml(truncate(cleanText(issue.title), 90))}`);
-      if (issue.analysis_summary) {
-        lines.push(
-          `  <i>${escapeHtml(truncate(cleanText(issue.analysis_summary), 120))}</i>`
-        );
-      }
-      lines.push(`  ${escapeHtml(issue.html_url)}`);
-    }
-    if (items.truncatedIssues > 0) {
-      lines.push(`  …y ${items.truncatedIssues} más`);
-    }
-  }
-
+  const lines = [
+    `• <b>${escapeHtml(ref)}</b> ${escapeHtml(truncate(cleanText(title), 100))}`,
+  ];
+  if (summary) lines.push(`  ↳ ${escapeHtml(summary)}`);
+  lines.push(`  ${author ? `@${escapeHtml(author)} · ` : ""}${escapeHtml(url)}`);
   return lines.join("\n");
+}
+
+/** Junta bloques en mensajes de ≤ MAX_MESSAGE_LENGTH sin partir ningún bloque. */
+export function packMessages(units: string[]): string[] {
+  const messages: string[] = [];
+  let current = "";
+  for (const unit of units) {
+    const piece = fitTelegramLimit(unit);
+    const next = current ? `${current}\n\n${piece}` : piece;
+    if (next.length > MAX_MESSAGE_LENGTH && current) {
+      messages.push(current);
+      current = piece;
+    } else {
+      current = next;
+    }
+  }
+  if (current) messages.push(current);
+  return messages;
+}
+
+function countLabel(issues: number, prs: number): string {
+  const parts: string[] = [];
+  if (issues > 0) parts.push(plural(issues, "issue", "issues"));
+  if (prs > 0) parts.push(plural(prs, "PR", "PRs"));
+  return parts.join(" y ");
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
 }
 
 function truncate(s: string, max: number): string {
@@ -220,77 +305,8 @@ function truncate(s: string, max: number): string {
   return `${s.slice(0, max - 1).trimEnd()}…`;
 }
 
-function buildPullRequestMessages(
-  prs: PullRequestWithRepo[],
-  focus: PullRequestPriorityResult
-): string[] {
-  const byId = new Map(prs.map((pr) => [prKey(pr), pr]));
-  const used = new Set<string>();
-  const blocks: string[] = [];
-
-  const emit = (pr: PullRequestWithRepo, priority: string, reason: string) => {
-    const key = prKey(pr);
-    if (used.has(key)) return;
-    used.add(key);
-    const meta = `${pr.owner}/${pr.repo_name}#${pr.pr_number} · ${relativeAge(
-      pr.created_at
-    )}`;
-    const lines = [
-      `<b>${priority.toUpperCase()}</b> ${escapeHtml(meta)}`,
-      escapeHtml(truncate(cleanText(reason), 120)),
-      "",
-      escapeHtml(pr.html_url),
-    ];
-    blocks.push(lines.join("\n"));
-  };
-
-  for (const item of focus.focus) {
-    const pr = byId.get(item.id);
-    if (!pr) continue;
-    emit(pr, item.priority, item.reason || truncate(cleanText(pr.title), 110));
-  }
-
-  // ponytail: el LLM a veces devuelve ids que no matchean → no perder PRs, listar los que falten.
-  for (const pr of prs) {
-    emit(pr, "medium", truncate(cleanText(pr.title), 110));
-  }
-
-  return blocks.length > 0 ? [blocks.join("\n\n")] : [];
-}
-
-async function buildPullRequestFocus(
-  prs: PullRequestWithRepo[]
-): Promise<PullRequestPriorityResult> {
-  const input = prs.map((pr) => ({
-    id: prKey(pr),
-    repo: `${pr.owner}/${pr.repo_name}`,
-    number: pr.pr_number,
-    title: truncate(cleanText(pr.title), 160),
-    description: pr.body
-      ? truncate(cleanText(pr.body), MAX_PR_DESCRIPTION_CHARS)
-      : null,
-    author: pr.author,
-    age: relativeAge(pr.created_at),
-    comments: pr.comments,
-    labels: parseLabels(pr.labels),
-    url: pr.html_url,
-  }));
-
-  try {
-    return await prioritizePullRequests(input);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[digest] priorización IA de PRs no disponible: ${msg}`);
-    return {
-      summary: "IA no disponible; foco provisional por antigüedad.",
-      focus: input.slice(0, 3).map((pr) => ({
-        id: pr.id,
-        priority: "medium",
-        reason: `PR externa abierta desde hace ${pr.age}; revisar si bloquea algo importante.`,
-        action: "",
-      })),
-    };
-  }
+function issueKey(issue: IssueWithRepo): string {
+  return `${issue.owner}/${issue.repo_name}#${issue.issue_number}`;
 }
 
 function prKey(pr: PullRequestWithRepo): string {
@@ -299,26 +315,4 @@ function prKey(pr: PullRequestWithRepo): string {
 
 function cleanText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
-}
-
-function parseLabels(raw: string | null): string[] {
-  if (!raw) return [];
-  try {
-    const labels = JSON.parse(raw) as unknown;
-    if (!Array.isArray(labels)) return [];
-    return labels.filter((label): label is string => typeof label === "string");
-  } catch {
-    return [];
-  }
-}
-
-function relativeAge(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  if (diff < 0) return "ahora";
-  const minutes = Math.round(diff / 60_000);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 48) return `${hours}h`;
-  const days = Math.round(hours / 24);
-  return `${days}d`;
 }

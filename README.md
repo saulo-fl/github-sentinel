@@ -19,9 +19,22 @@ Pensado para correr 24/7 en un MiniPC o servidor (Windows o macOS).
 
 ## Esta variante: Telegram + APOLO
 
-Fork de [midudev/github-sentinel](https://github.com/midudev/github-sentinel) con dos cambios:
+Fork de [midudev/github-sentinel](https://github.com/midudev/github-sentinel) con estos cambios:
 el digest llega por un **bot de Telegram** (en vez de WhatsApp/CallMeBot) y corre como
-servicio **systemd** en APOLO (Ubuntu) con **Ollama** local (`qwen3-vl:4b-instruct`).
+servicio **systemd** en APOLO (Ubuntu).
+
+### Qué avisa el digest
+
+- Solo lo **nuevo**: issues abiertas (de cualquier autor) y PRs abiertos de **otras personas**
+  (sin bots ni PRs del dueño del repo) que no se hayan avisado antes. Cada elemento se marca
+  con `notified_at` al enviarse y no vuelve a salir. Sin novedades, no se manda nada.
+- Formato: un resumen general (cuántos issues y PRs nuevos en cuántos repos) y luego un bloque
+  por repo con cada elemento, su resumen de una frase y su enlace.
+- Los resúmenes los escribe `claude -p` (`SUMMARY_CMD`, modelo `SUMMARY_MODEL`). El texto de las
+  issues es de terceros: claude corre sin herramientas, sin MCP, sin ajustes de usuario, en una
+  carpeta temporal vacía y sin los tokens del entorno. Si falla, sale la primera línea de la
+  descripción.
+- Al añadir un repo, lo que ya tenía abierto cuenta como avisado.
 
 ### Telegram
 
